@@ -34,6 +34,9 @@ RULES = {
   "irq-log": Rule("vrts", "CWE-479, CERT SIG30-C"),
   "irq-volatile": Rule("vrts", "BARR-C 1.8, CERT DCL22-C, CWE-362"),
   "thread-hold": Rule("vrts", "CWE-1322"),
+  "thread-loop": Rule("vrts", "CWE-835, CWE-1322"),
+  "thread-split": Rule("vrts", "MISRA Dir 5.1, CERT CON43-C, CWE-362"),
+  "thread-wait": Rule("vrts", "MISRA Dir 5.2, CWE-833"),
   "heap-owner": Rule("vrts", "CWE-416, CERT MEM30-C"),
   "heap-cleared": Rule("vrts", "CWE-401, CERT MEM31-C"),
   "no-heap": Rule("vrts", "MISRA 21.3", opt_in=True),
@@ -48,6 +51,7 @@ RULES = {
   "config-unread": Rule("files", "MISRA 2.5"),
   "switch-default": Rule("values", "CERT MSC01-C, CWE-478"),
   "status-used": Rule("values", "CERT EXP12-C, CWE-252"),
+  "static-unread": Rule("values", "MISRA 2.2, CERT MSC13-C, CWE-563"),
   "float-literal": Rule("values", "MISRA 10.7, BARR-C 5.4.b, CWE-1176"),
   "conversion": Rule("gcc", "MISRA 10.3, CWE-197"),
   "static-scope": Rule("gcc", "MISRA 8.7, MISRA 8.8, CERT DCL15-C"),
@@ -66,12 +70,16 @@ GRAPH_RULES = (
 FILE_RULES = ("header-object", "header-guard", "extern-in-c", "own-header-first")
 # Rules of files telling code of others from Core, which only `vendor` of `lint.yaml` does
 TREE_RULES = ("include-form", "config-order", "config-unread")
-VALUE_RULES = ("switch-default", "status-used", "float-literal", "irq-volatile")
+VALUE_RULES = (
+  "switch-default", "status-used", "static-unread", "float-literal", "irq-volatile",
+  "thread-loop", "thread-split", "thread-wait",
+)
 OPT_INS = tuple(name for name, rule in RULES.items() if rule.opt_in)
 # Rules of form on the code a project writes, those of MISRA C by number beside them
 FORM_RULES = tuple(name for name, rule in RULES.items() if rule.family == "forms")
 DEFAULT_FORMS = frozenset(name for name in FORM_RULES if not RULES[name].opt_in)
 MISRA_NAME = re.compile(r"^misra-\d+\.\d+$") # a rule of MISRA C:2012 the addon of cppcheck checks
+INDIRECT = "__indirect_call" # callee gcc gives every call through a pointer
 START = "Reset_Handler" # the start of the program, in the vector table but no interrupt
 HEAP_C = ("malloc", "calloc", "realloc", "free") # heap of the C library, beside that of VRTS
 CONFIG_HEADERS = ("main.h", "boot.h") # configure the build, every tree takes them in quotes
@@ -206,6 +214,10 @@ def find_threads(graph:Graph, texts:dict[str, str], roles:Roles) -> list[Thread]
     found.append(Thread(graph.title(last_word(args[0]), path), last_word(args[1]), path, line))
   return found
 
+def starts(callee:str, roles:Roles) -> bool:
+  """`callee` starts a thread or an interrupt on a function it is given."""
+  return callee == roles.thread or any(fnmatchcase(callee, glob) for glob in roles.irq_starts)
+
 def hidden_calls(graph:Graph, texts:dict[str, str], roles:Roles) -> list[str]:
   """
   Places of calls starting a thread or an interrupt whose arguments no source read shows.
@@ -213,10 +225,8 @@ def hidden_calls(graph:Graph, texts:dict[str, str], roles:Roles) -> list[str]:
   A macro around such a call hides its function and stack, so the rules of threads
   and interrupts pass it by.
   """
-  def starts(callee:str) -> bool:
-    return callee == roles.thread or any(fnmatchcase(callee, g) for g in roles.irq_starts)
   found = set()
-  for _, site in calls_to(graph, starts):
+  for _, site in calls_to(graph, lambda callee: starts(callee, roles)):
     path, line, _ = place(site)
     if path in texts and not args_at(texts, site): found.add(f"{PATH.local(path)}:{line}")
   return sorted(found)
@@ -287,6 +297,30 @@ def reachable(graph:Graph, roots:list[str], stop:set[str]) -> set[str]:
       queue.append(callee)
   return seen
 
+def tie_handlers(graph:Graph, texts:dict[str, str], roles:Roles):
+  """
+  Calls through pointers in `graph` tied to the functions given for them.
+
+  A function given to a module, as in `CMD_AddCommand("jrn", cmd_jrn)`,
+  runs where that module calls through a pointer, here in `CMD_Step`.
+  Threads and interrupts have roles of their own, and nothing runs in an interrupt by a guess.
+  """
+  irq = reachable(graph, irq_roots(graph, texts, roles), roles.panic)
+  through:dict[str, list[str]] = {} # what calls through a pointer, by its file
+  for title, fn in graph.functions.items():
+    if title not in irq and calls(graph, title, INDIRECT):
+      through.setdefault(fn.path, []).append(title)
+  takers = {title for title, fn in graph.functions.items()
+    if fn.path in through and not starts(title, roles)}
+  for callee, site in calls_to(graph, lambda callee: callee in takers):
+    for arg in args_at(texts, site):
+      name = last_word(arg)
+      given = graph.title(name, place(site)[0])
+      # A function called for its value, `wait_for(done())`, is given to nobody
+      if given not in graph.functions or not arg.endswith(name): continue
+      for caller in through[graph.functions[callee].path]:
+        if caller != given: graph.calls[caller].append((given, site))
+
 def contexts(
   graph:Graph, texts:dict[str, str],
   threads:list[Thread], roles:Roles,
@@ -303,10 +337,11 @@ def check_graph(
   project_dir:str = "",
 ) -> list[Finding]:
   """
-  VRTS: what interrupts and threads reach, who clears the arena of a thread, and recursion.
+  VRTS: what interrupts and threads reach, and who clears the arena of a thread.
 
-  The arena counts the function a call stands in by the source, so `-Os` inlining
-  a helper into its caller changes no verdict.
+  A step clearing the arena is the function the source shows, wherever gcc put its code,
+  so `-Os` inlining it into its caller changes no verdict.
+  A helper inlined into that step counts as the caller's own.
   A panic ends the program, so an interrupt reaching the log through it logs nothing more.
   """
   found = []
@@ -326,27 +361,42 @@ def check_graph(
         f"interrupt writes the console buffer threads write: {chain_text(graph, chain)}"))
   if "no-heap" in opt_ins: found += check_no_heap(graph, roles, project_dir)
   bodies = Bodies(texts)
-  clears = [(place(site), site) for _, site in calls_to(graph, lambda c: c == roles.heap_clear)]
   owners = {(graph.functions[t.title].path, graph.functions[t.title].name)
     for t in threads if t.title in graph.functions}
-  for (path, line, col), _ in clears:
+  clears:dict[str, set[str]] = {} # by place of the call, the functions of the graph making it
+  for caller, callees in graph.calls.items():
+    for callee, site in callees:
+      if callee == roles.heap_clear: clears.setdefault(site, set()).add(caller)
+  for site, callers in clears.items():
+    path, line, col = place(site)
     owner = bodies.around(path, line)
     if (path, owner) in owners: continue
+    # A step of a thread may clear, when the thread takes no blocks outside it
+    users = [t.title for t in threads if t.title in callers or reach(graph, t.title, callers, api)]
+    outside = without_calls_of(graph, bodies, path, owner) if owner else graph
+    stop = api | {graph.title(owner, path)}
+    taken = [chain for title in users if (chain := reach(outside, title, {roles.heap_new}, stop))]
+    if users and not taken: continue
+    also = f", also those of {chain_text(graph, taken[0])}" if taken else ""
     found.append(Finding("heap-owner", PATH.local(path), line, col,
-      f"`{owner or roles.heap_clear}` frees every block of the thread calling it", owner,
+      f"`{owner or roles.heap_clear}` frees every block of the thread calling it{also}", owner,
       RULES["heap-owner"].refs))
   for thread in threads:
     fn = graph.functions.get(thread.title)
     if not fn: continue
     if chain := reach(graph, thread.title, roles.holds, api):
       found.append(at("thread-hold", fn, f"thread keeps the core: {chain_text(graph, chain)}"))
-    cleared = any(path == fn.path and bodies.around(path, line) == fn.name
-      for (path, line, _), _ in clears)
     chain = reach(graph, thread.title, {roles.heap_new}, api)
-    if chain and not cleared:
+    if chain and not reach(graph, thread.title, {roles.heap_clear}, api):
       found.append(at("heap-cleared", fn, f"thread never calls `{roles.heap_clear}` "
         f"for blocks of {chain_text(graph, chain)}"))
-  return found + check_recursion(graph)
+  return found
+
+def without_calls_of(graph:Graph, bodies:Bodies, path:str, name:str) -> Graph:
+  """`graph` without the calls the source puts in the function `name` of `path`, inlined or not."""
+  inside = lambda site: place(site)[0] == path and bodies.around(path, place(site)[1]) == name
+  return Graph(graph.functions, {title: [(callee, site) for callee, site in callees
+    if not inside(site)] for title, callees in graph.calls.items()})
 
 def check_no_heap(graph:Graph, roles:Roles, project_dir:str) -> list[Finding]:
   """Each call from the code of the project into the heap, of VRTS or of the C library."""
@@ -419,7 +469,7 @@ def deepest(graph:Graph, root:str) -> int:
     if title in memo: return memo[title]
     fn = graph.functions.get(title)
     if fn is None: return 0
-    # A callee seen on the way is a cycle, which `recursion` reports
+    # A callee already on the path closes a cycle, which counts for one turn
     below = [walk(callee, seen | {title}) for callee, _ in graph.calls.get(title, [])
       if callee not in seen]
     memo[title] = (fn.frame or 0) + max(below, default=0)
@@ -488,13 +538,13 @@ def check_files(texts:dict[str, str]) -> list[Finding]:
         if not sources.defines_object(statement): continue
         found.append(Finding("header-object", local, sources.line_of(body, start), 1,
           "header defines a variable, so every file including it gets its own",
-          refs=RULES["header-object"].refs))
+          sources.declared_name(statement), RULES["header-object"].refs))
       continue
     for start, statement in declarations:
       if not re.match(r"\s*extern\b", statement): continue
       found.append(Finding("extern-in-c", local, sources.line_of(body, start), 1,
         "`extern` belongs to the header of the file that defines it",
-        refs=RULES["extern-in-c"].refs))
+        sources.declared_name(statement), RULES["extern-in-c"].refs))
     if missing := own_header(path, text): found.append(missing)
   return found
 
@@ -546,7 +596,7 @@ def check_includes(texts:dict[str, str], trees:Trees) -> list[Finding]:
       else: where = PLACES[tree]
       form = f'"{name}"' if quoted else f"<{name}>"
       found.append(Finding("include-form", local, line, 1, f"`{base}` {where}, so `{form}`",
-        refs=RULES["include-form"].refs))
+        base, RULES["include-form"].refs))
   return found
 
 def check_config(texts:dict[str, str], every:dict[str, str], main_h:str) -> list[Finding]:

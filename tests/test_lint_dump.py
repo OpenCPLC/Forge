@@ -1,6 +1,6 @@
 # tests/test_lint_dump.py
 
-"""What cppcheck proves of real C, read back from its dump: switches, entries, calls, accesses."""
+"""What cppcheck proves of real C, read back from its dump: values, calls, accesses, loops."""
 
 import os
 import xml.etree.ElementTree as ET
@@ -10,6 +10,7 @@ from xaeian.cmd import run, which
 from opencplc.lint.dump import Tokens, read_dump
 from opencplc.lint.checkers import CPPCHECK_MIN, Unit as Build, run_cppcheck, too_old
 from opencplc.lint.command import read_unit, without_vendor
+from opencplc.lint.values import merge, check_loops, check_splits, check_waits
 from opencplc.utils import tools
 
 # Found as `make lint` finds it: the Forge package on Windows, where PATH plays no part
@@ -161,14 +162,131 @@ float scaled_f(float x) { return x * 2.0f; }
 double doubled(double d) { return d * 2.0; }
 void halved(float *x) { *x *= 0.5; }
 float initial(void) { float y = 2.0; return y; }
+typedef void (*handler_t)(uint8_t event);
+typedef struct NODE { struct NODE *next; uint8_t left; } NODE_t;
+static uint32_t flags;
+static uint8_t is_busy(NODE_t *node) { return node->left; }
+static void work(NODE_t *node) { node->left--; }
+void masks(void) { while((flags & 1) == 0) {} }
+void spins(void) { while(1) work(0); }
+void rests(void) { while(1) { work(0); let(); } }
+void skips(void) { for(;;) { if(flags) continue; let(); } }
+void sorts(void)
+{
+  while(1) {
+    switch(flags) { case 0: let(); break; case 1: work(0); let(); break; default: let(); }
+  }
+}
+void picks(void) { while(1) { switch(flags) { case 0: let(); break; case 1: let(); } } }
+void falls(void) { while(1) { switch(flags) { case 0: work(0); default: let(); } } }
+void breaks(void) { while(1) { switch(flags) { case 0: break; default: let(); } } }
+void cycles(void)
+{
+  while(1) {
+    switch(machine) {
+      case MODE_Idle: case MODE_Run: let(); break;
+      case MODE_Stop: let(); break;
+    }
+  }
+}
+void nested(void) { while(1) { do { let(); } while(flags); } }
+void copies(void) { uint32_t now; do { now = flags; } while(!(now & 1)); }
+void assigns(void) { uint32_t now; while((now = flags) & 1) {} }
+void idles(NODE_t *node) { while(is_busy(node)) {} }
+void leaves(void) { while(1) { if(flags) break; } }
+void counts(NODE_t *node) { for(uint8_t i = 0; i < 4; i++) work(node); }
+void follows(NODE_t *node) { while(node) node = node->next; }
+void leads(NODE_t *node) { while(node) { NODE_t *next = node->next; work(node); node = next; } }
+void wraps(void) { do { flags = 1; } while(0); }
+void agrees(void) { uint32_t now; do { now = flags; } while(now != flags); }
+void drains(NODE_t *node) { while(is_busy(node)) work(node); }
+void tires(void) { uint8_t left = 9; while(!flags) { if(!left--) return; } }
+void stops(void) { uint8_t left = 9; while(1) { if(left) left--; else break; } }
+void calls(handler_t handler) { while(flags) handler(1); }
+void quits(void) { while(1) { if(!flags) let(); else return; } }
+static void fetch(uint8_t *to) { *to = 1; }
+void gathers(void) { uint8_t got = 0; while(!got) fetch(&got); }
+void resumes(uint8_t *at)
+{
+  switch(*at) { case 0: while(1) { *at = 1; case 1: if(flags) return; let(); } }
+}
+void lists(void) { while(1) { LIST_EACH(node) { work(0); } } let(); }
+uint8_t shown;
+static uint8_t armed, left, right, trail[4];
+static uint32_t passes = 5;
+static uint8_t taken, lent, spared, traced, marked, loaded_by_name;
+#define IS_MARKED (marked == 1)
+uint8_t stores(uint8_t at)
+{
+  armed = 1; // `armed` is read by nobody
+  trail[at] = 1;
+  left = right = 0;
+  passes++;
+  lent = spared = traced = marked = loaded_by_name = shown = 1;
+  send(&lent, 1);
+  (void)spared;
+#if TRACE
+  send(traced, 1);
+#endif
+  asm("ldr r0, =loaded_by_name");
+  return taken++;
+}
+uint8_t shadows(void) { uint8_t armed = 2; return armed; }
+typedef struct { uint16_t a; uint16_t b; } PAIR_t;
+static PAIR_t pair_out;
+static uint16_t block[4];
+static struct { uint16_t *data; } holder = { block };
+uint16_t sample(void);
+void halves(uint16_t x) { pair_out.a = x; let(); pair_out.b = x; }
+void whole_first(PAIR_t x) { pair_out = x; let(); pair_out.b = 1; }
+void fills(void) { for(uint8_t i = 0; i < 4; i++) { block[i] = i; let(); } }
+void refills(uint8_t i) { while(flags) { block[i] = 1; let(); } }
+void rounds(void) { while(1) { pair_out.a = 1; pair_out.b = 2; let(); } }
+void reads(void) { pair_out.a = sample(); pair_out.b = 2; }
+void sends(void) { send((const uint8_t *)&pair_out, sizeof(pair_out)); }
+void serves(void) { send((const uint8_t *)&holder, sizeof(holder)); }
+static uint8_t go_a, go_b, busy, turn = 1;
+void first(void) { while(!go_a) let(); go_b = 1; }
+void second(void) { while(!go_b) let(); go_a = 1; }
+void locks(void) { while(busy) let(); busy = 1; work(0); busy = 0; }
+void takes(void) { while(!turn) let(); turn = 0; }
+#include <stdbool.h>
+static bool go_c = false, go_d, go_e, go_f;
+static uint8_t fault, done_g;
+static PAIR_t pair_true;
+static uint16_t regs_init[2];
+void third(void) { while(go_c == false) let(); go_d = true; }
+void fourth(void) { while(!go_d) let(); go_c = true; }
+void unwritten(void) { for(; !go_e; ) let(); }
+void twice(void) { while(!go_f) let(); while(!go_f) let(); go_f = true; }
+static bool try_step(void)
+{
+  if(fault) goto fail;
+  work(0);
+  return true;
+fail:
+  done_g = 1;
+  return false;
+}
+void after_fail(void) { while(!done_g) let(); }
+void truly(uint16_t x) { while(true) { pair_true.a = x; let(); pair_true.b = x; let(); } }
+void restarts(uint16_t x)
+{
+  regs_init[0] = 0; regs_init[1] = 0;
+  regs_init[0] = x; let(); regs_init[1] = x;
+}
+void sends_regs(void) { send((const uint8_t *)regs_init, sizeof(regs_init)); }
+#include "own.h"
 """
+OWN_H = "static uint8_t kept;\nstatic inline void keep(void) { kept = 1; }\n"
 
-@pytest.fixture()
-def facts(tmp_path):
+@pytest.fixture(scope="module")
+def facts(tmp_path_factory):
   """Facts of `SOURCE` as `app.c`, read from the dump cppcheck writes beside it."""
   if not USABLE: pytest.skip(f"cppcheck {'.'.join(map(str, CPPCHECK_MIN))} or newer required")
-  root = PATH.normalize(str(tmp_path))
+  root = PATH.normalize(str(tmp_path_factory.mktemp("facts")))
   FILE.save(f"{root}/app.c", SOURCE)
+  FILE.save(f"{root}/own.h", OWN_H)
   done = run([CPPCHECK, "--quiet", "--dump", "--std=c11", "--library=gnu", f"{root}/app.c"])
   assert FILE.exists(f"{root}/app.c.dump"), done.stderr + done.stdout
   with file_context(root_path=root):
@@ -249,6 +367,30 @@ def a_loop_with_no_barrier_polls_what_it_reads(facts):
   polled = {(a.function, a.polled) for a in facts.accesses if a.name == "done" and a.read}
   assert polled == {("waits", True), ("yields", False), ("app.c:ready", True), ("once", False),
     ("later", True)}
+  # A bracket that groups is no call, so it hides no polling
+  assert ("masks", True) in {(a.function, a.polled) for a in facts.accesses if a.name == "flags"}
+
+def a_loop_that_can_keep_the_core_comes_out_however_it_is_written(facts):
+  every = set(facts.ways)
+  found = {f.function for f in check_loops(merge([facts]), {"let"}, every, every, "")}
+  assert found == {
+    "spins", "skips", "breaks", "lists", # endless, on every turn or on one way round
+    "picks", # no `case` takes the other values
+    "waits", "asks", "later", "masks", "copies", "assigns", "idles", "leaves",
+  }
+
+def a_way_holds_the_calls_on_it_and_a_switch_has_one_for_each_case(facts):
+  loops = {loop.function: loop for loop in facts.loops}
+  assert loops["spins"].endless and loops["spins"].ways == {frozenset({"app.c:work"})}
+  assert frozenset() in loops["skips"].ways
+  assert frozenset({"let"}) in loops["sorts"].ways and frozenset() not in loops["sorts"].ways
+  assert not loops["idles"].endless and loops["idles"].given == {"app.c:is_busy"}
+
+def a_case_inside_a_loop_and_the_body_of_an_unread_macro_stay_on_the_way(facts):
+  # A protothread enters its loop at `case 1`, and nothing read here says what `LIST_EACH` is
+  ways = {loop.function: loop.ways for loop in facts.loops}
+  assert ways["resumes"] == {frozenset({"let"})}
+  assert ways["lists"] == {frozenset({"LIST_EACH", "app.c:work"})}
 
 def a_clamp_right_after_the_conversion_closes_the_enum(facts):
   parity = {e.function: e for e in facts.entries if e.enum == "PAR_t"}
@@ -269,6 +411,13 @@ def a_state_machine_stepping_its_own_enum_stays_closed(facts):
   assert all(e.values.within(facts.enums["STEP_t"]) for e in steps)
   # A copy from a struct of the same type brings typed values, no raw bytes
   assert not [e for e in facts.entries if e.function == "typed"]
+
+def a_static_variable_only_ever_written_is_unread(facts):
+  # A step alone reads for nobody, and the rest is read, though not always where cppcheck looks.
+  # Another source may read `shown`, which is global, and its own copy of `kept` from `own.h`.
+  assert {u.name for u in facts.unread} == {"armed", "left", "right", "trail", "passes"}
+  line = SOURCE.splitlines().index("static uint32_t passes = 5;") + 1
+  assert ("app.c", line) in {(u.path, u.line) for u in facts.unread}
 
 def a_bound_written_as_an_unsigned_word_reads_signed():
   # Version 2.17 of cppcheck writes the impossible `-1` below an unsigned byte as `2**64 - 1`
@@ -296,6 +445,48 @@ def raw_bytes_reach_an_enum_variable_as_they_reach_a_field(facts):
   raw = [(e.source, e.member) for e in facts.entries if e.function == "raw_enum"]
   # A copy from a variable of the same enum is a typed one
   assert sorted(raw) == [("bare", ""), ("given", "")]
+
+def parts_written_around_a_call_split_and_what_takes_them_whole_comes_out(facts):
+  # A whole copy opens an update too, and `fills` reaches another element on each turn,
+  # while `refills` writes one element again, `rounds` starts anew on each turn
+  # and `reads` writes its first part once `sample` returns
+  splits = {(s.function, s.call) for s in facts.splits
+    if s.key in ("app.c:pair_out", "app.c:block")}
+  assert splits == {("halves", "let"), ("whole_first", "let"), ("fills", "let")}
+  assert {("app.c:pair_out", "sends"), ("app.c:holder", "serves")} <= facts.taken
+  # `holder` keeps the address of `block`, so whoever takes `holder` takes `block` along
+  assert facts.kept == {("app.c:holder", "app.c:block")}
+
+def a_wait_names_its_flags_and_what_stands_past_it(facts):
+  flags = {loop.function: loop.flags for loop in facts.loops}
+  assert flags["first"] == {"app.c:go_a"} and flags["takes"] == {"app.c:turn"}
+  # A lock its zero lets through waits for nobody, nor does a wait a call or a copy decides
+  assert not flags["locks"] and not flags["idles"] and not flags["copies"]
+  line = SOURCE.splitlines().index("void first(void) { while(!go_a) let(); go_b = 1; }") + 1
+  assert ("first", "app.c:go_b", frozenset({("app.c", line)})) in facts.steps
+  # A flag starting above zero is written before any function runs
+  assert ("", "app.c:turn", frozenset()) in facts.steps
+  # `for` keeps its condition between the semicolons
+  assert flags["unwritten"] == {"app.c:go_e"}
+
+def true_and_false_hold_their_values(facts):
+  # Read as C11, both are bare names to cppcheck
+  loops = {loop.function: loop for loop in facts.loops}
+  assert loops["truly"].endless and loops["third"].flags == {"app.c:go_c"}
+  assert ("", "app.c:go_c", frozenset()) not in facts.steps
+
+def a_part_written_again_starts_the_update_anew(facts):
+  # Zeros first, then a new value in each part with `let` between them
+  assert ("restarts", "let") in {(s.function, s.call) for s in facts.splits}
+
+def waits_on_each_other_and_parts_around_a_release_come_out_of_real_code(facts):
+  program = merge([facts])
+  # A `goto` may come to `fail` from before any wait, and two waits of one line give one finding
+  found = [f.function for f in check_waits(program, "")]
+  assert sorted(found) == ["first", "fourth", "second", "third", "twice"]
+  runs = {"one": {"halves", "whole_first", "fills", "reads"}, "two": {"sends", "serves"}}
+  found = check_splits(program, {"let"}, runs, set(), "")
+  assert {f.function for f in found} == {"halves", "whole_first", "fills"}
 
 def a_dump_without_a_configuration_reads_as_none(tmp_path):
   # All cppcheck leaves of a source an `#error` or an unknown macro stopped: its raw tokens
@@ -327,4 +518,3 @@ def a_source_cppcheck_stops_on_goes_again_with_every_path(tmp_path, monkeypatch)
   assert unread == [f"{root}/app/broken.c"]
   # The stop of the narrow path goes, the one every path gives stays
   assert [(f.rule, f.path) for f in found] == [("preprocessorErrorDirective", "app/broken.c")]
-

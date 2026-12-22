@@ -22,6 +22,8 @@ void let(void);
 void delay(unsigned int ms);
 void sleep(unsigned int ms);
 void vrts_thread(void (*fn)(void), unsigned int *stack);
+void run_suite(void (*suite)(void));
+void run_case(void (*fn)(void));
 #endif
 """
 VRTS_C = """#include "vrts.h"
@@ -30,6 +32,8 @@ void let(void) { ticks++; }
 void delay(unsigned int ms) { while(ms--) let(); }
 void sleep(unsigned int ms) { while(ms--) ticks++; }
 void vrts_thread(void (*fn)(void), unsigned int *stack) { if(stack) fn(); }
+void run_suite(void (*suite)(void)) { suite(); }
+void run_case(void (*fn)(void)) { fn(); }
 __attribute__((weak)) void TIM2_IRQHandler(void) { ticks = 0; }
 __attribute__((weak)) void USART2_IRQHandler(void) { delay(1); }
 """
@@ -40,11 +44,15 @@ static void loop(void)
   while(1) sleep(10);
 }
 void TIM2_IRQHandler(void) { let(); }
+static void walk(unsigned int depth) { if(depth) walk(depth - 1); let(); }
+static void suite(void) { run_case(let); }
 #if 0
   thread(off, stack_off);
 #endif
 int main(void)
 {
+  walk(2);
+  run_suite(suite);
   thread(loop, stack_loop);
   return 0;
 }
@@ -86,6 +94,7 @@ def rules_read_what_gcc_writes(built):
   assert sorted((f.rule, f.path, f.function) for f in check.found) == [
     ("irq-yield", "core/vrts.c", "USART2_IRQHandler"), # weak, and no other definition
     ("irq-yield", "project/main.c", "TIM2_IRQHandler"), # strong, the weak one gives way
+    ("recursion", "project/main.c", "walk"),
     ("thread-hold", "project/main.c", "loop"),
   ]
   assert [(s.thread, s.frame, s.size) for s in check.stacks] == [("loop", 68, 256)]
@@ -94,6 +103,13 @@ def rules_read_what_gcc_writes(built):
   # A static function is keyed by its file.
   assert {"project/main.c:loop", "main"} <= check.thread
   assert {"TIM2_IRQHandler", "let"} <= check.irq
+
+@pytest.mark.skipif(GCC is None, reason="arm-none-eabi-gcc required")
+def a_function_given_to_the_module_it_calls_is_no_recursion(built):
+  # `suite` calls `run_case`, and only a guess says `run_case` may call it back
+  check = forge_check(built, "core", "project", "cortex-m4")
+  assert "project/main.c:suite" in check.thread
+  assert [f.function for f in check.found if f.rule == "recursion"] == ["walk"]
 
 @pytest.mark.skipif(GCC is None, reason="arm-none-eabi-gcc required")
 def a_thread_shows_the_limit_its_margin_gives_and_a_misspelled_one_stands_out(built):

@@ -37,6 +37,8 @@ CPPCHECK_OFF = (
   # though from `0x8000` the cast changes it:
   # every finding of it in projects was of that kind, and a fix breaks code.
   "redundantAssignment",
+  # It wants `const` on a parameter the callback type sets, as the context of `PDB_Filter_t`
+  "constParameterCallback",
 )
 # Flags of the rules gcc checks, compiled into the sources of the project only
 GCC_RULES = {

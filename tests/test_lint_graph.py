@@ -5,20 +5,14 @@
 from xaeian import file_context
 import pytest
 from opencplc.lint.graph import Graph, read, settle_weak, drop_unlinked
-
-INDIRECT = "__indirect_call" # callee gcc gives every call through a pointer
 from opencplc.lint.lintfile import Margins
 from opencplc.lint.rules import (
-  Roles, Thread, find_threads, hidden_calls, check_graph, check_stacks, deepest, contexts,
+  INDIRECT, Thread, find_threads, hidden_calls, tie_handlers, check_graph, check_recursion,
+  check_stacks, deepest, contexts,
 )
-from conftest import ci_node as node, ci_edge as edge, ci_graph as graph_of
+from conftest import ci_node as node, ci_edge as edge, ci_graph as graph_of, lint_roles
 
-ROLES = Roles(
-  {"let", "delay", "delay_until", "timeout"}, {"sleep", "sleep_until"},
-  {"heap_alloc", "heap_free", "heap_new", "heap_clear"}, "heap_new", "heap_clear",
-  "vrts_thread", ["IRQHandler", "_Handler"], ["IRQ_Enable*"], ["Callback", "FallHandler"],
-  {"cortex-m4": 51}, [], ["_LOG_*", "DBG_*"], {"panic", "vrts_panic"}, "status_t", ["*_Load"],
-)
+ROLES = lint_roles()
 LOOP = Thread("loop", "stack_loop", "a.c", 1)
 
 @pytest.fixture(autouse=True)
@@ -40,6 +34,16 @@ def graph_keeps_frames_and_tells_statics_apart():
   assert graph.functions["helper"].frame == 32 # a bounded frame gives its bound
   assert graph.functions["grow"].frame is None
   assert "memcpy" not in graph.functions # declared, so compiled elsewhere
+
+def a_call_gcc_gives_no_place_keeps_its_stack():
+  # `-Os` splits `calc.part.0` off `calc`, and the edge between them has no label
+  graph = graph_of(
+    node("calc", "a.c:3:6", "16 bytes (static)"),
+    node("a.c:calc.part.0", "a.c:3:6", "4096 bytes (static)"),
+    'edge: { sourcename: "calc" targetname: "a.c:calc.part.0" }',
+  )
+  assert graph.calls["calc"] == [("a.c:calc.part.0", "a.c:3:1")]
+  assert deepest(graph, "calc") == 4112
 
 def a_weak_definition_gives_way_or_takes_its_global_name():
   graph = graph_of(
@@ -125,24 +129,38 @@ DEBUG = Thread("debug", "stack_debug", "a.c", 2)
 def library_clearing_the_arena_is_found_and_the_thread_is_not():
   graph = graph_of(
     node("master", "a.c:1:6"), node("debug", "a.c:5:6"), node("mb.c:read_bits", "mb.c:1:12"),
+    node("format", "s.c:9:7"),
     edge("master", "mb.c:read_bits", "a.c:3:3"), edge("mb.c:read_bits", "heap_new", "mb.c:3:3"),
     edge("mb.c:read_bits", "heap_clear", "mb.c:4:3"), edge("debug", "heap_clear", "a.c:7:3"),
+    edge("master", "format", "a.c:2:3"), edge("format", "heap_new", "s.c:11:3"),
   )
   found = check_graph(graph, {"a.c": THREADS_C, "mb.c": MODBUS_C}, [MASTER, DEBUG], ROLES)
-  # The thread leans on the library to clear, so it breaks the other half of the rule
   assert [(f.rule, f.path, f.line, f.col, f.function) for f in found] == [
-    ("heap-owner", "mb.c", 4, 3, "read_bits"), ("heap-cleared", "a.c", 1, 1, "master")]
+    ("heap-owner", "mb.c", 4, 3, "read_bits")]
+  assert "also those of `format` (a.c:2)" in found[0].message
 
-def an_inlined_helper_still_counts_by_its_source():
-  """`-Os` puts `read_bits` inside `master`, and the call to `heap_clear` stays in `read_bits`."""
+def a_step_of_the_thread_clears_its_own_blocks():
+  texts = {"s.c": "bool step(void)\n{\n  read_line();\n  heap_clear();\n  return true;\n}\n"}
   graph = graph_of(
-    node("master", "a.c:1:6"), node("debug", "a.c:5:6"),
-    edge("master", "heap_new", "mb.c:3:3"), edge("master", "heap_clear", "mb.c:4:3"),
-    edge("debug", "heap_clear", "a.c:7:3"),
+    node("loop", "a.c:1:6"), node("step", "s.c:1:6"), node("read_line", "s.c:9:7"),
+    edge("loop", "step", "a.c:3:5"), edge("step", "read_line", "s.c:3:3"),
+    edge("read_line", "heap_new", "s.c:11:3"), edge("step", "heap_clear", "s.c:4:3"),
   )
-  found = check_graph(graph, {"a.c": THREADS_C, "mb.c": MODBUS_C}, [MASTER, DEBUG], ROLES)
-  assert [(f.rule, f.function) for f in found] == [
-    ("heap-owner", "read_bits"), ("heap-cleared", "master")]
+  assert check_graph(graph, texts, [LOOP], ROLES) == []
+
+def an_inlined_step_gives_the_verdict_of_its_own_function():
+  """`-Os` puts `read_bits` inside `master`, and the calls of `read_bits` stay in its source."""
+  texts = {"a.c": THREADS_C, "mb.c": MODBUS_C}
+  inlined = (node("master", "a.c:1:6"), node("debug", "a.c:5:6"),
+    edge("master", "heap_new", "mb.c:3:3"), edge("master", "heap_clear", "mb.c:4:3"),
+    edge("debug", "heap_clear", "a.c:7:3"))
+  # The step clears its own blocks, and only `format` taking more outside it is a finding
+  assert check_graph(graph_of(*inlined), texts, [MASTER, DEBUG], ROLES) == []
+  graph = graph_of(*inlined, node("format", "s.c:9:7"),
+    edge("master", "format", "a.c:2:3"), edge("format", "heap_new", "s.c:11:3"))
+  found = check_graph(graph, texts, [MASTER, DEBUG], ROLES)
+  assert [(f.rule, f.function) for f in found] == [("heap-owner", "read_bits")]
+  assert "also those of `format` (a.c:2)" in found[0].message
 
 def code_the_linker_left_out_is_no_part_of_the_program():
   """`DBG_Loop` of a thread compiled out by `#if`: `--gc-sections` leaves it out of the image."""
@@ -171,9 +189,8 @@ def each_cycle_is_reported_once_at_its_first_function():
     edge("decode", "field", "pb.c:42:5"), edge("field", "decode", "pb.c:22:5"),
     edge("walk", "walk", "t.c:5:5"),
   )
-  found = check_graph(graph, {}, [], ROLES)
-  assert sorted((f.path, f.line) for f in found if f.rule == "recursion") == [
-    ("pb.c", 20), ("t.c", 3)]
+  assert sorted((f.rule, f.path, f.line) for f in check_recursion(graph)) == [
+    ("recursion", "pb.c", 20), ("recursion", "t.c", 3)]
 
 def stack_adds_frames_on_the_deepest_path_and_counts_nothing_it_cannot_see():
   graph = graph_of(
@@ -255,3 +272,33 @@ def interrupts_and_threads_share_what_both_call():
   irq, thread = contexts(graph, {}, [Thread("loop", "stack_loop", "a.c", 1)], ROLES)
   assert {"TIM2_IRQHandler", "tick"} <= irq and "setup" not in irq
   assert {"loop", "tick", "main", "setup"} <= thread
+
+CMD_C = """void setup(void)
+{
+  CMD_Add("jrn", cmd_jrn);
+  CMD_Add("now", when(cmd_now));
+  vrts_thread(&loop, stack_loop);
+  IRQ_EnableUART(reg, 2, on_byte, &uart);
+}
+"""
+
+def a_function_given_to_a_module_runs_where_that_module_calls_through_a_pointer():
+  graph = graph_of(
+    node("setup", "a.c:1:6"), node("cmd_jrn", "a.c:20:6", "900 bytes (static)"),
+    node("cmd_now", "a.c:30:6"), node("loop", "a.c:40:6"), node("on_byte", "a.c:50:6"),
+    node("CMD_Add", "cmd.c:1:6"), node("CMD_Step", "cmd.c:9:6"), node("when", "w.c:1:6"),
+    node("vrts_thread", "vrts.c:1:6"), node("vrts_init", "vrts.c:9:6"),
+    node("IRQ_EnableUART", "irq.c:1:6"), node("USART1_IRQHandler", "irq.c:9:6"),
+    node("USART2_IRQHandler", "cmd.c:20:6"),
+    edge("setup", "CMD_Add", "a.c:3:3"), edge("setup", "CMD_Add", "a.c:4:3"),
+    edge("setup", "vrts_thread", "a.c:5:3"), edge("setup", "IRQ_EnableUART", "a.c:6:3"),
+    edge("CMD_Step", INDIRECT, "cmd.c:12:5"), edge("vrts_init", INDIRECT, "vrts.c:12:5"),
+    edge("USART1_IRQHandler", INDIRECT, "irq.c:12:5"),
+    edge("USART2_IRQHandler", INDIRECT, "cmd.c:22:5"),
+  )
+  tie_handlers(graph, {"a.c": CMD_C}, ROLES)
+  assert graph.calls["CMD_Step"] == [(INDIRECT, "cmd.c:12:5"), ("cmd_jrn", "a.c:3:3")]
+  # Threads and interrupts have roles of their own, and nothing runs in an interrupt by a guess
+  assert graph.calls["vrts_init"] == [(INDIRECT, "vrts.c:12:5")]
+  assert graph.calls["USART1_IRQHandler"] == [(INDIRECT, "irq.c:12:5")]
+  assert graph.calls["USART2_IRQHandler"] == [(INDIRECT, "cmd.c:22:5")]

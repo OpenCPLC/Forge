@@ -19,12 +19,14 @@ from .. import utils
 from .finding import Finding
 from .graph import load_graph, settle_weak, drop_unlinked
 from .rules import (
-  Bodies, Trees, Stack, GRAPH_RULES, FILE_RULES, TREE_RULES, VALUE_RULES, OPT_INS, FORM_RULES,
-  DEFAULT_FORMS, MISRA_NAME, load_roles, split_opt_ins, vendor_code, find_threads, hidden_calls,
-  contexts, check_graph, check_stacks, check_files, check_includes, check_config,
+  Bodies, Trees, Stack, Roles, GRAPH_RULES, FILE_RULES, TREE_RULES, VALUE_RULES, OPT_INS,
+  FORM_RULES, DEFAULT_FORMS, MISRA_NAME, load_roles, split_opt_ins, vendor_code, find_threads,
+  hidden_calls, tie_handlers, reachable, contexts, check_graph, check_recursion, check_stacks,
+  check_files, check_includes, check_config,
 )
 from .values import (
-  merge, local_key, check_switches, check_status, check_literals, check_volatile,
+  merge, local_key, check_switches, check_status, check_unread, check_literals, check_volatile,
+  check_loops, check_splits, check_waits,
 )
 from .lintfile import LINT, LintFileError, Margins, Waiver, read, exceptions, keep
 from .checkers import (
@@ -52,6 +54,8 @@ class Check:
   texts: dict[str, str]                            # sources and headers checked, as gcc wrote them
   irq: set[str] = field(default_factory=set)       # keys of the functions an interrupt runs
   thread: set[str] = field(default_factory=set)    # and of those a thread or `main` runs
+  # And of those each thread runs, by its own key, `main` left out
+  runs: dict[str, set[str]] = field(default_factory=dict)
   graphed: set[str] = field(default_factory=set)   # and of every function the call graph holds
   hidden: list[str] = field(default_factory=list)  # thread and interrupt starts a macro hides
   stray: list[str] = field(default_factory=list)   # names `stack-margin` gives that run no thread
@@ -133,15 +137,22 @@ def forge_check(
   settle_weak(graph, weak_titles(graphed, sources_of))
   sizes = stack_sizes(elf)
   drop_unlinked(graph, set(sizes))
+  # Before the ties, which say what may run where, not who calls whom
+  found += check_recursion(graph)
+  tie_handlers(graph, texts, roles)
   threads = find_threads(graph, texts, roles)
   margins = (read(pro_dir, core=False) or {}).get("stack-margin", Margins())
   stacks, misfits = check_stacks(graph, threads, sizes, 4 * roles.frame.get(cpu, 0), margins)
   found += check_graph(graph, texts, threads, roles, opt_ins, pro_dir) + misfits
   irq, thread = contexts(graph, texts, threads, roles)
+  stop = roles.yields | roles.holds | roles.panic
+  runs = {t.title: reachable(graph, [t.title], stop) for t in threads}
   ran = files + GRAPH_RULES + tuple(rule for rule in GRAPH_OPT_INS if rule in opt_ins)
   stray = sorted(set(margins.threads) - {stack.thread for stack in stacks})
   return Check(found, stacks, ran, texts, {local_key(t) for t in irq},
-    {local_key(t) for t in thread}, {local_key(t) for t in graph.functions},
+    {local_key(t) for t in thread},
+    {local_key(title): set(map(local_key, reached)) for title, reached in runs.items()},
+    {local_key(t) for t in graph.functions},
     hidden_calls(graph, texts, roles), stray)
 
 def load_all_waivers(core_dir:str, pro_dir:str) -> tuple[list[Waiver], list[str]]:
@@ -250,8 +261,8 @@ def vouching(waivers:list[Waiver]):
   return vouched
 
 def value_check(
-  facts:list[Facts], check:Check, status:str, waivers:list[Waiver],
-  vendor:list[tuple[str, str]],
+  facts:list[Facts], check:Check, roles:Roles, waivers:list[Waiver],
+  project_dir:str,
 ) -> dict[str, list[Finding]]:
   """
   Rules on types and proven values over the facts of every source of the application.
@@ -260,10 +271,15 @@ def value_check(
   """
   program = merge(facts)
   found = check_switches(program, vouching(waivers))
-  found += check_status(program, status)
+  found += check_status(program, roles.status)
+  found += check_unread(program)
   found += check_literals(program)
   found += check_volatile(program, check.irq, check.thread, check.graphed)
-  found = [f for f in found if not vendor_code(f.path, vendor)]
+  started = set().union(*check.runs.values())
+  found += check_loops(program, roles.yields | roles.panic, started, check.graphed, project_dir)
+  found += check_splits(program, roles.yields, check.runs, check.graphed, project_dir)
+  found += check_waits(program, project_dir)
+  found = [f for f in found if not vendor_code(f.path, roles.vendor)]
   return {rule: [f for f in found if f.rule == rule] for rule in VALUE_RULES}
 
 def run_lint(pro:Project) -> int:
@@ -357,7 +373,7 @@ def lint(pro:Project) -> int:
       for path in unread: p.wrn(unread_text(path))
       for finding in found: take(finding.rule if finding.rule in forms else "cppcheck", finding)
       for finding in styled: take("cppcheck-style", finding)
-      if facts: checks |= value_check(facts, check, roles.status, waivers, vendor)
+      if facts: checks |= value_check(facts, check, roles, waivers, pro.pro_dir)
     for finding in analyzing.result():
       take(finding.rule if finding.rule in GCC_RULES else "analyzer", finding)
   checks |= {name: list(items.values()) for name, items in outside.items()}

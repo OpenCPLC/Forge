@@ -1,5 +1,10 @@
 # Changes `opencplc`
 
+## `0.6.4` Loops
+
+- Lint finds loops keeping core, torn shared data, endless waits and unread `static` variables
+- Thread stacks count shell commands and other callbacks
+
 ## `0.6.3` Record
 
 - Release record names tag, firmware version and board variant

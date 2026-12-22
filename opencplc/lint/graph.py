@@ -15,7 +15,8 @@ from xaeian import FILE
 
 TITLE = re.compile(r'graph: \{ title: "([^"]+)"')
 NODE = re.compile(r'node: \{ title: "([^"]+)" label: "([^"]*)"')
-EDGE = re.compile(r'edge: \{ sourcename: "([^"]+)" targetname: "([^"]+)" label: "([^"]*)"')
+# A call gcc makes itself has no label, as into `name.part.0` split off a function
+EDGE = re.compile(r'edge: \{ sourcename: "([^"]+)" targetname: "([^"]+)"(?: label: "([^"]*)")?')
 FRAME = re.compile(r"(\d+) bytes \(([\w,]+)\)")
 
 @dataclass
@@ -55,7 +56,11 @@ def read(text:str, graph:Graph) -> str:
       size = None if frame[2] == "dynamic" else int(frame[1])
       graph.functions[node[1]] = Function(parts[0], path, number, size)
     elif edge := EDGE.match(line):
-      graph.calls.setdefault(edge[1], []).append((edge[2], edge[3]))
+      caller, callee, site = edge.groups()
+      if site is None: # gcc describes a function before its calls
+        fn = graph.functions[caller]
+        site = f"{fn.path}:{fn.line}:1"
+      graph.calls.setdefault(caller, []).append((callee, site))
     elif title := TITLE.match(line):
       source = title[1]
   return source

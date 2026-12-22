@@ -180,6 +180,13 @@ def defines_object(statement:str) -> bool:
   if tagged := TAGGED.match(declarator): return bool(WORD.search(declarator[tagged.end():]))
   return len(WORD.findall(declarator)) >= 2
 
+def declared_name(statement:str) -> str:
+  """Name a declaration gives: `x` of `extern int *x[4];`, `f` of `extern void f(void);`."""
+  flat = flatten(without_attributes(statement)).split("=", 1)[0]
+  if pointer := re.search(r"\(\s*\*\s*(\w+)", flat): return pointer[1] # pointer to a function
+  words = WORD.findall(re.split(r"[\[(]", flat, maxsplit=1)[0])
+  return words[-1] if words else ""
+
 def first_include(text:str) -> tuple[str, int]|None:
   """File and line of the first `#include` of `text`, `None` without one."""
   text = uncommented(text)

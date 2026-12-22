@@ -390,6 +390,16 @@ def ci_graph(*lines:str):
   read("\n".join(['graph: { title: "a.c"', *lines, "}"]), graph)
   return graph
 
+def lint_roles():
+  """Roles a Core gives its API."""
+  from opencplc.lint.rules import Roles
+  return Roles(
+    {"let", "delay", "delay_until", "timeout"}, {"sleep", "sleep_until"},
+    {"heap_alloc", "heap_free", "heap_new", "heap_clear"}, "heap_new", "heap_clear",
+    "vrts_thread", ["IRQHandler", "_Handler"], ["IRQ_Enable*"], ["Callback", "FallHandler"],
+    {"cortex-m4": 51}, [], ["_LOG_*", "DBG_*"], {"panic", "vrts_panic"}, "status_t", ["*_Load"],
+  )
+
 def lint_finding(rule:str, path:str, function:str=""):
   """Finding of `rule` at `path`, inside `function` when one is named."""
   from opencplc.lint.finding import Finding
@@ -406,6 +416,18 @@ def value_entry(values, kind:str="assignment", param=None, checked:bool=False):
   """A `uint8_t` entering `MODE_t` in `parse` of `frame.c`, a raw copy into its field `mode`."""
   from opencplc.lint.dump import Entry
   return Entry("MODE_t", "frame.c", 7, "parse", kind, "uint8_t", values, param, "mode", checked)
+
+def value_loop(*ways, endless:bool=True, path:str="app/app.c"):
+  """Loop of the function `loop`, each of its `ways` round as the functions called on it."""
+  from opencplc.lint.dump import Loop
+  return Loop(path, 5, "loop", endless, frozenset(map(frozenset, ways)), frozenset())
+
+def value_loops(loop, started=frozenset({"loop"}), **facts) -> list[str]:
+  """Functions `check_loops` reports for `loop` of the project `app`, in a program of `facts`."""
+  from opencplc.lint.dump import Unit
+  from opencplc.lint.values import merge, check_loops
+  program = merge([Unit(loops=[loop], **facts)])
+  return [f.function for f in check_loops(program, {"let", "panic"}, set(started), set(), "app")]
 
 def value_found(*units) -> list[tuple[str, str]]:
   """Rule and message of each finding `check_switches` gives over `units`."""

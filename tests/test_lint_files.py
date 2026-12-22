@@ -41,6 +41,8 @@ def header_holds_declarations_and_never_storage():
   assert [(f.rule, f.line) for f in found] == [
     ("header-object", 14), ("header-object", 15), ("header-object", 16), ("header-object", 17)]
   assert found[0].path == "lib/mod.h"
+  # The name an exception gives, `lib/mod.h:counter`
+  assert [f.function for f in found] == ["counter", "TABLE", "instance", "anonymous"]
 
 def declarations_tell_storage_from_types_and_prototypes():
   assert defines_object("static uint8_t buffer[64] = { 0 }")
@@ -94,7 +96,7 @@ def extern_belongs_to_headers():
     "int run(void) { extern int late; return late; }\n")
   FILE.save("app.h", "#ifndef APP_H_\n#define APP_H_\n#endif\n")
   found = check_files({"app.c": text})
-  assert [(f.rule, f.line) for f in found] == [("extern-in-c", 3)]
+  assert [(f.rule, f.line, f.function) for f in found] == [("extern-in-c", 3, "_estack")]
 
 def source_starts_with_the_header_it_implements():
   sources = {
@@ -128,6 +130,7 @@ def an_include_marks_the_tree_of_its_file():
   ]
   assert found[0].message == '`xmath.h` lies in Core, as this file does, so `"xmath.h"`'
   assert found[1].message == "`stm32g0xx.h` is code of others, so `<stm32g0xx.h>`"
+  assert found[1].function == "stm32g0xx.h"
 
 def a_project_inside_core_is_a_tree_of_its_own():
   for path in ("core/lib/uart.h", "core/.tests/wb55/main.h", "core/.tests/wb55/pins.h"):
